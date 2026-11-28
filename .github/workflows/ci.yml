@@ -1,0 +1,33 @@
+name: ClinicFlow CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+jobs:
+  build-test-analyze:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install tools (CMake, Cppcheck, gcovr)
+        run: sudo apt-get update && sudo apt-get install -y cmake cppcheck gcovr
+
+      - name: Run Static Analysis (Cppcheck - New Tool)
+        run: cppcheck --enable=warning,performance --error-exitcode=1 -I include src/
+
+      - name: Configure CMake with Coverage
+        run: cmake -B build -DENABLE_COVERAGE=ON
+
+      - name: Build Project & Tests
+        run: cmake --build build -j
+
+      - name: Run Unit Tests (TDD + Mocks)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Generate Test Coverage Summary
+        run: gcovr -r . --filter "src/" --filter "include/"
