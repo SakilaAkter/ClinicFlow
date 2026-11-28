@@ -2,7 +2,7 @@
 
 A modular CLI-based Clinic Appointment & Billing Management System written in C++17 using CMake, GoogleTest/GoogleMock, GitHub Actions CI, and Cppcheck.
 
-Status: Production Ready (v1.1)
+Status: Active Development (v1.2)
 
 ## Design Patterns Used
 
