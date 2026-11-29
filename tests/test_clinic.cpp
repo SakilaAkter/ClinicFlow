@@ -9,64 +9,79 @@ using ::testing::Return;
 
 class MockStorage : public IStorage {
 public:
-    MOCK_METHOD(void, save, (const std::vector<std::shared_ptr<Appointment>>&), (override));
-    MOCK_METHOD(std::vector<std::shared_ptr<Appointment>>, load, (), (override));
+    MOCK_METHOD(bool, saveAppointments, (const std::vector<std::shared_ptr<Appointment>>&), (override));
+    MOCK_METHOD(std::vector<std::shared_ptr<Appointment>>, loadAppointments, (), (override));
 };
 
-class MockGateway : public IPaymentGateway {
+class MockPaymentGateway : public IPaymentGateway {
 public:
-    MOCK_METHOD(bool, charge, (int, double), (override));
+    MOCK_METHOD(bool, charge, (int patientId, double amount), (override));
 };
 
 class MockNotifier : public INotifier {
 public:
-    MOCK_METHOD(void, send, (int, const std::string&), (override));
+    MOCK_METHOD(void, send, (int patientId, const std::string& message), (override));
 };
 
-TEST(ClinicTests, FactoryCreatesRegularAndEmergency) {
-    RegularFactory reg;
-    EmergencyFactory emerg;
-    EXPECT_DOUBLE_EQ(reg.create(1, 10, "Ali")->getFee(), 50.0);
-    EXPECT_DOUBLE_EQ(emerg.create(2, 10, "Sara")->getFee(), 120.0);
+// 1. Test Factory Method
+TEST(FactoryMethodTest, CreatesCorrectTypesAndFees) {
+    RegularAppointmentFactory reg;
+    EmergencyAppointmentFactory emerg;
+
+    auto a1 = reg.create(1, 10, "Smith");
+    auto a2 = emerg.create(2, 11, "Adams");
+
+    EXPECT_EQ(a1->getType(), "REGULAR");
+    EXPECT_DOUBLE_EQ(a1->getFee(), 50.0);
+    EXPECT_EQ(a2->getType(), "EMERGENCY");
+    EXPECT_DOUBLE_EQ(a2->getFee(), 120.0);
 }
 
-TEST(ClinicTests, IteratorFiltersBookedOnly) {
-    RegularFactory reg;
-    std::vector<std::shared_ptr<Appointment>> items = {
-        reg.create(1, 10, "A", "BOOKED"),
-        reg.create(2, 10, "B", "CANCELLED"),
-        reg.create(3, 10, "C", "BOOKED")
-    };
-    StatusIterator it(items, "BOOKED");
-    ASSERT_TRUE(it.hasNext());
-    EXPECT_EQ(it.next()->id, 1);
-    ASSERT_TRUE(it.hasNext());
-    EXPECT_EQ(it.next()->id, 3);
-    EXPECT_FALSE(it.hasNext());
+// 2. Test Iterator (Filtering by Status)
+TEST(IteratorTest, FiltersOnlyBookedAppointments) {
+    AppointmentCollection col;
+    RegularAppointmentFactory reg;
+    col.add(reg.create(1, 10, "A", "BOOKED"));
+    col.add(reg.create(2, 11, "B", "CANCELLED"));
+    col.add(reg.create(3, 12, "C", "BOOKED"));
+
+    auto it = col.createIterator("BOOKED");
+    ASSERT_TRUE(it->hasNext());
+    EXPECT_EQ(it->next()->getId(), 1);
+    ASSERT_TRUE(it->hasNext());
+    EXPECT_EQ(it->next()->getId(), 3);
+    EXPECT_FALSE(it->hasNext());
 }
 
-TEST(ClinicTests, MediatorTriggersBillingAndNotificationWithMocks) {
-    NiceMock<MockStorage> storage;
-    MockGateway gateway;
-    MockNotifier notifier;
+// 3. Test Mediator + Mocks (Booking & Completion triggers Billing + Notification)
+TEST(MediatorWorkflowTest, CompleteAppointmentTriggersPaymentAndNotification) {
+    NiceMock<MockStorage> mockStorage;
+    MockPaymentGateway mockGateway;
+    MockNotifier mockNotifier;
 
-    EXPECT_CALL(notifier, send(7, HasSubstr("Booked")));
-    EXPECT_CALL(gateway, charge(7, 120.0)).WillOnce(Return(true));
-    EXPECT_CALL(notifier, send(7, HasSubstr("Paid")));
+    ON_CALL(mockStorage, loadAppointments()).WillByDefault(Return(std::vector<std::shared_ptr<Appointment>>{}));
+    EXPECT_CALL(mockStorage, saveAppointments(_)).Times(2).WillRepeatedly(Return(true));
 
-    AppointmentModule appts(storage);
-    BillingModule billing(gateway);
-    NotificationModule notifications(notifier);
-    ClinicMediator mediator(appts, billing, notifications);
+    // Expect booking notification, then charge $120, then payment success notification
+    EXPECT_CALL(mockNotifier, send(42, HasSubstr("booked")));
+    EXPECT_CALL(mockGateway, charge(42, 120.0)).WillOnce(Return(true));
+    EXPECT_CALL(mockNotifier, send(42, HasSubstr("Payment successful")));
 
-    EmergencyFactory emerg;
-    auto a = appts.book(7, "Khan", emerg);
-    EXPECT_TRUE(appts.complete(a->id));
+    AppointmentModule apptMod(mockStorage);
+    BillingModule billMod(mockGateway);
+    NotificationModule notifMod(mockNotifier);
+    ClinicMediator mediator(apptMod, billMod, notifMod);
+
+    EmergencyAppointmentFactory emerg;
+    auto appt = apptMod.book(42, "House", emerg);
+    EXPECT_TRUE(apptMod.complete(appt->getId()));
 }
 
-TEST(ClinicTests, PatientRegistrationAndLookup) {
-    PatientModule pm;
-    auto p = pm.registerPatient("Nadia");
-    EXPECT_TRUE(pm.exists(p.id));
-    EXPECT_FALSE(pm.exists(99));
+// 4. Test Patient Module
+TEST(PatientModuleTest, RegistersAndFindsPatients) {
+    PatientModule patients;
+    auto p = patients.registerPatient("Alice");
+    EXPECT_TRUE(patients.exists(p.id));
+    EXPECT_EQ(patients.findById(p.id)->name, "Alice");
+    EXPECT_FALSE(patients.exists(999));
 }
