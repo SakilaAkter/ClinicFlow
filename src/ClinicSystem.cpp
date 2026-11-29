@@ -1,100 +1,168 @@
 #include "ClinicSystem.hpp"
 #include <fstream>
+#include <iostream>
 #include <sstream>
 
-// Module 1
+// --- PatientModule ---
 Patient PatientModule::registerPatient(const std::string& name) {
     Patient p{nextId_++, name};
     patients_.push_back(p);
     return p;
 }
 
-bool PatientModule::exists(int id) const {
-    for (const auto& p : patients_) if (p.id == id) return true;
-    return false;
+bool PatientModule::exists(int patientId) const {
+    return findById(patientId) != nullptr;
 }
 
-// Module 2
+const Patient* PatientModule::findById(int patientId) const {
+    for (const auto& p : patients_) {
+        if (p.id == patientId) return &p;
+    }
+    return nullptr;
+}
+
+// --- AppointmentModule ---
 AppointmentModule::AppointmentModule(IStorage& storage) : storage_(storage) {
-    list_ = storage_.load();
-    for (const auto& a : list_) if (a->id >= nextId_) nextId_ = a->id + 1;
+    auto loaded = storage_.loadAppointments();
+    for (const auto& appt : loaded) {
+        collection_.add(appt);
+        if (appt->getId() >= nextId_) {
+            nextId_ = appt->getId() + 1;
+        }
+    }
+}
+
+void AppointmentModule::persist() {
+    std::vector<std::shared_ptr<Appointment>> all;
+    auto it = collection_.createIterator();
+    while (it->hasNext()) {
+        all.push_back(it->next());
+    }
+    storage_.saveAppointments(all);
 }
 
 std::shared_ptr<Appointment> AppointmentModule::book(
     int patientId, const std::string& doctor, const AppointmentFactory& factory) {
     auto appt = factory.create(nextId_++, patientId, doctor, "BOOKED");
-    list_.push_back(appt);
-    storage_.save(list_);
-    if (mediator_) mediator_->notify("BOOKED", appt->id);
+    collection_.add(appt);
+    persist();
+    if (mediator_) {
+        mediator_->notify("AppointmentModule", "BOOKED", appt->getId());
+    }
     return appt;
 }
 
 bool AppointmentModule::complete(int appointmentId) {
-    auto appt = find(appointmentId);
-    if (!appt || appt->status != "BOOKED") return false;
-    appt->status = "COMPLETED";
-    storage_.save(list_);
-    if (mediator_) mediator_->notify("COMPLETED", appointmentId);
+    auto appt = collection_.findById(appointmentId);
+    if (!appt || appt->getStatus() != "BOOKED") return false;
+    appt->setStatus("COMPLETED");
+    persist();
+    if (mediator_) {
+        mediator_->notify("AppointmentModule", "COMPLETED", appointmentId);
+    }
     return true;
 }
 
 bool AppointmentModule::cancel(int appointmentId) {
-    auto appt = find(appointmentId);
-    if (!appt || appt->status != "BOOKED") return false;
-    appt->status = "CANCELLED";
-    storage_.save(list_);
-    if (mediator_) mediator_->notify("CANCELLED", appointmentId);
+    auto appt = collection_.findById(appointmentId);
+    if (!appt || appt->getStatus() != "BOOKED") return false;
+    appt->setStatus("CANCELLED");
+    persist();
+    if (mediator_) {
+        mediator_->notify("AppointmentModule", "CANCELLED", appointmentId);
+    }
     return true;
 }
 
-std::shared_ptr<Appointment> AppointmentModule::find(int appointmentId) const {
-    for (const auto& a : list_) if (a->id == appointmentId) return a;
-    return nullptr;
+std::shared_ptr<Appointment> AppointmentModule::getById(int appointmentId) const {
+    return collection_.findById(appointmentId);
 }
 
-// Mediator
-ClinicMediator::ClinicMediator(AppointmentModule& a, BillingModule& b, NotificationModule& n)
-    : appts_(a), billing_(b), notif_(n) {
-    appts_.setMediator(this);
+std::unique_ptr<IIterator<std::shared_ptr<Appointment>>> AppointmentModule::getIterator(
+    const std::string& statusFilter) const {
+    return collection_.createIterator(statusFilter);
 }
 
-void ClinicMediator::notify(const std::string& event, int appointmentId) {
-    auto appt = appts_.find(appointmentId);
+// --- BillingModule ---
+bool BillingModule::processPayment(const Appointment& appt) {
+    return gateway_.charge(appt.getPatientId(), appt.getFee());
+}
+
+// --- NotificationModule ---
+void NotificationModule::notifyPatient(int patientId, const std::string& message) {
+    notifier_.send(patientId, message);
+}
+
+// --- ClinicMediator ---
+ClinicMediator::ClinicMediator(
+    AppointmentModule& appointments, BillingModule& billing, NotificationModule& notifications)
+    : appointments_(appointments), billing_(billing), notifications_(notifications) {
+    appointments_.setMediator(this);
+}
+
+void ClinicMediator::notify(const std::string& sender, const std::string& event, int appointmentId) {
+    auto appt = appointments_.getById(appointmentId);
     if (!appt) return;
 
-    if (event == "BOOKED") {
-        notif_.alert(appt->patientId, "Booked #" + std::to_string(appt->id));
-    } else if (event == "COMPLETED") {
-        bool ok = billing_.pay(*appt);
-        notif_.alert(appt->patientId, ok ? "Paid #" + std::to_string(appt->id) : "Payment Failed");
-    } else if (event == "CANCELLED") {
-        notif_.alert(appt->patientId, "Cancelled #" + std::to_string(appt->id));
+    if (sender == "AppointmentModule" && event == "BOOKED") {
+        notifications_.notifyPatient(
+            appt->getPatientId(),
+            "Appointment #" + std::to_string(appt->getId()) + " booked with Dr. " + appt->getDoctorName());
+    } else if (sender == "AppointmentModule" && event == "COMPLETED") {
+        bool paid = billing_.processPayment(*appt);
+        std::string msg = paid ? "Payment successful for Appointment #" : "Payment FAILED for Appointment #";
+        notifications_.notifyPatient(appt->getPatientId(), msg + std::to_string(appt->getId()));
+    } else if (sender == "AppointmentModule" && event == "CANCELLED") {
+        notifications_.notifyPatient(
+            appt->getPatientId(), "Appointment #" + std::to_string(appt->getId()) + " cancelled.");
     }
 }
 
-// Module 5
-void CsvStorage::save(const std::vector<std::shared_ptr<Appointment>>& list) {
-    std::ofstream out(path_);
-    for (const auto& a : list) {
-        out << a->id << "," << a->patientId << "," << a->doctor << "," << a->getType() << "," << a->status << "\n";
+// --- CsvFileStorage ---
+bool CsvFileStorage::saveAppointments(const std::vector<std::shared_ptr<Appointment>>& appointments) {
+    std::ofstream out(filename_);
+    if (!out.is_open()) return false;
+    for (const auto& a : appointments) {
+        out << a->getId() << "," << a->getPatientId() << "," << a->getDoctorName()
+            << "," << a->getType() << "," << a->getStatus() << "\n";
     }
+    return true;
 }
 
-std::vector<std::shared_ptr<Appointment>> CsvStorage::load() {
-    std::vector<std::shared_ptr<Appointment>> out;
-    std::ifstream in(path_);
-    RegularFactory reg;
-    EmergencyFactory emerg;
+std::vector<std::shared_ptr<Appointment>> CsvFileStorage::loadAppointments() {
+    std::vector<std::shared_ptr<Appointment>> result;
+    std::ifstream in(filename_);
+    if (!in.is_open()) return result;
+
+    RegularAppointmentFactory regFactory;
+    EmergencyAppointmentFactory emergFactory;
+
     std::string line;
     while (std::getline(in, line)) {
+        if (line.empty()) continue;
         std::stringstream ss(line);
-        std::string id, pid, doc, type, st;
-        if (std::getline(ss, id, ',') && std::getline(ss, pid, ',') &&
-            std::getline(ss, doc, ',') && std::getline(ss, type, ',') && std::getline(ss, st)) {
-            out.push_back(type == "EMERGENCY"
-                ? emerg.create(std::stoi(id), std::stoi(pid), doc, st)
-                : reg.create(std::stoi(id), std::stoi(pid), doc, st));
+        std::string idStr, pidStr, doctor, type, status;
+        if (std::getline(ss, idStr, ',') && std::getline(ss, pidStr, ',') &&
+            std::getline(ss, doctor, ',') && std::getline(ss, type, ',') &&
+            std::getline(ss, status)) {
+            int id = std::stoi(idStr);
+            int pid = std::stoi(pidStr);
+            if (type == "EMERGENCY") {
+                result.push_back(emergFactory.create(id, pid, doctor, status));
+            } else {
+                result.push_back(regFactory.create(id, pid, doctor, status));
+            }
         }
     }
-    return out;
+    return result;
+}
+
+// --- Console Adapters ---
+bool ConsolePaymentGateway::charge(int patientId, double amount) {
+    std::cout << "[Billing] Charged Patient #" << patientId << " amount $" << amount << "\n";
+    return true;
+}
+
+void ConsoleNotifier::send(int patientId, const std::string& message) {
+    std::cout << "[SMS/Email to Patient #" << patientId << "] " << message << "\n";
 }
